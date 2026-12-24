@@ -43,7 +43,7 @@ Output per contract:
 
 ## Source Resolution Priority
 
-1. **Explorer API** — `https://explorer.ritualfoundation.org/api/v2/smart-contracts/{address}` — best quality, includes ABI and compiler version
+1. **Explorer API** — `https://explorer.ritualfoundation.org/api/verify/{address}` (and `/source`) — best quality, includes ABI, compiler version, and verified sources
 2. **GitHub** — configured per contract in `registry.json` — fallback for unverified contracts
 3. **Bytecode analysis** — always available; extracts selectors and resolves via 4byte.directory
 

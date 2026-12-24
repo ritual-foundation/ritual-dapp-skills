@@ -100,7 +100,7 @@ def check_readme_links(repo_root: Path, readme: Path, svg_files: list[Path]) -> 
         if not target.exists():
             errors.append(f"{readme}: linked SVG does not exist ({rel})")
 
-    svg_rel_set = {str(p.relative_to(repo_root)) for p in svg_files}
+    svg_rel_set = {p.relative_to(repo_root).as_posix() for p in svg_files}
     link_set = set(links)
     missing_in_readme = sorted(svg_rel_set - link_set)
     if missing_in_readme:
@@ -211,7 +211,7 @@ def main() -> int:
             errors.append("remote check requested but no git ref could be determined")
         else:
             for svg in svg_files:
-                rel = str(svg.relative_to(repo_root))
+                rel = svg.relative_to(repo_root).as_posix()
                 errors.extend(check_remote_svg(args.repo, ref, rel))
 
     if errors:
