@@ -197,9 +197,6 @@ optimizer_runs = 200
 
 [rpc_endpoints]
 ritual = "${RITUAL_RPC_URL}"
-
-[etherscan]
-ritual = { key = "unused", url = "${RITUAL_VERIFIER_URL}" }
 ```
 
 ### Deploy Script
@@ -238,15 +235,15 @@ forge script script/Deploy.s.sol:DeployScript \
   --broadcast \
   -vvvv
 
-# Verify an already-deployed contract
+# Export Standard JSON Input for explorer verification
 forge verify-contract \
-  --chain 784 \
-  --watch \
-  --verifier custom \
-  --verifier-url "$RITUAL_VERIFIER_URL" \
-  --verifier-api-key unused \
+  --show-standard-json-input \
   <CONTRACT_ADDRESS> \
-  src/MyRitualConsumer.sol:MyRitualConsumer
+  src/MyRitualConsumer.sol:MyRitualConsumer > standard-json.json
+
+# Verify in browser at:
+#   https://explorer.ritualfoundation.org/address/<CONTRACT_ADDRESS>/verify
+# Or POST standardJsonInput to https://explorer.ritualfoundation.org/api/verify (see below)
 ```
 
 ### Deploy with `forge create` (Single Contract)
@@ -266,73 +263,54 @@ forge create src/MyRitualConsumer.sol:MyRitualConsumer \
   --private-key $PRIVATE_KEY \
   --broadcast \
   --constructor-args 0xF04076756d8129Baec46Dc0F1c526Baec490C393 100
-
-# Deploy + verify in one command
-forge create src/MyRitualConsumer.sol:MyRitualConsumer \
-  --rpc-url $RITUAL_RPC_URL \
-  --private-key $PRIVATE_KEY \
-  --broadcast \
-  --verify \
-  --verifier custom \
-  --verifier-url "$RITUAL_VERIFIER_URL" \
-  --verifier-api-key unused
 ```
 
 > **Warning**: Without `--broadcast`, `forge create` only simulates the deployment — the contract will NOT actually be deployed on-chain. Always include `--broadcast` for real deployments.
 >
-> **Verification note**: Use `--verifier custom` with the chain's verification service URL. Do NOT use Sourcify (chain 784 is not registered). Do NOT point at the scanner UI hostname — use the RPC domain's `/api/verify/` path.
+> **Verification note**: Do NOT use Sourcify (chain 784 is not registered) or `https://rpc.ritualfoundation.org/api/verify` (returns 404). Ritual Chain (784) uses the explorer's JSON verification API at `https://explorer.ritualfoundation.org/api/verify` (not an Etherscan-compatible `forge verify-contract --verifier custom` endpoint).
 
 ## Contract Verification
 
-Ritual Chain (784) uses a custom verification service accessible via the RPC domain. Sourcify does not support chain 784. The scanner UI does not expose Etherscan/Blockscout-compatible API endpoints.
+Ritual Chain (784) verifies contracts through the Ritual Explorer JSON REST API (`https://explorer.ritualfoundation.org/api/verify`) or the web UI at `https://explorer.ritualfoundation.org/address/<CONTRACT_ADDRESS>/verify`. Sourcify does not support chain 784, and the RPC hostname does not serve `/api/verify`.
 
 ### Verify an Already-Deployed Contract
 
+Generate Standard JSON Input with Foundry and upload it at `https://explorer.ritualfoundation.org/address/<CONTRACT_ADDRESS>/verify` or submit directly to the Explorer JSON API:
+
 ```bash
 forge verify-contract \
-  --chain 784 \
-  --watch \
-  --verifier custom \
-  --verifier-url "$RITUAL_VERIFIER_URL" \
-  --verifier-api-key unused \
+  --show-standard-json-input \
   <CONTRACT_ADDRESS> \
-  src/MyContract.sol:MyContract
+  src/MyContract.sol:MyContract > standard-json.json
+
+jq -n \
+  --arg address "<CONTRACT_ADDRESS>" \
+  --arg compiler "v0.8.28+commit.7893614a" \
+  --arg name "MyContract" \
+  --slurpfile std standard-json.json \
+  '{address: $address, compilerVersion: $compiler, contractName: $name, standardJsonInput: $std[0]}' \
+  | curl -fsS -X POST "${RITUAL_VERIFIER_URL:-https://explorer.ritualfoundation.org/api/verify}" \
+      -H "Content-Type: application/json" \
+      -d @-
 ```
 
-Expected output sequence:
+`POST /api/verify` accepts either `{ address, compilerVersion, constructorArgs?, contractName?, standardJsonInput }` or `{ address, compilerVersion, constructorArgs?, contractName?, sources, evmVersion, optimizer, optimizerRuns }` (where `constructorArgs` is optional ABI-encoded hex without `0x`).
 
-1. `Submitting verification for [src/MyContract.sol:MyContract] 0x...`
-2. `Response: OK` / `GUID: <uuid>`
-3. Status polling: `Pending in queue` (may take ~15s)
-4. `Details: Pass - Verified`
-5. `Contract successfully verified`
+Expected flow:
 
-### Deploy + Verify One-Liner
-
-For contracts without constructor args:
-
-```bash
-forge create \
-  --broadcast \
-  --verify \
-  --verifier custom \
-  --verifier-url "$RITUAL_VERIFIER_URL" \
-  --verifier-api-key unused \
-  --rpc-url $RITUAL_RPC_URL \
-  --private-key $PRIVATE_KEY \
-  src/MyContract.sol:MyContract
-```
-
-For contracts with constructor args, prefer two-step: deploy first with `forge create --broadcast`, then verify separately with `forge verify-contract`. The combined one-liner can be brittle with complex constructor arg types.
+1. `POST https://explorer.ritualfoundation.org/api/verify` returns `{"jobId": "..."}` (or immediate `{"verified": true}`)
+2. Poll `GET https://explorer.ritualfoundation.org/api/verify?jobId=...` through `pending` → `compiling` → `comparing` → `uploading` → `done`
+3. Check status/ABI anytime at `GET https://explorer.ritualfoundation.org/api/verify/<CONTRACT_ADDRESS>`
 
 ### Verification Troubleshooting
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
-| `unsupported_chain` | Used Sourcify (default verifier) | Add `--verifier custom --verifier-url "$RITUAL_VERIFIER_URL"` |
-| `Bytecode does not match` | Compiler/optimizer/EVM version mismatch | Check `foundry.toml` matches the settings used at deploy time |
-| `Pending in queue` for >2 min | Verifier service overloaded or stalled | Retry; check service health |
-| HTML 404 response | Pointed verifier at scanner UI URL instead of RPC domain | Use `https://rpc.ritualfoundation.org/api/verify` not the scanner hostname |
+| `unsupported_chain` | Used Sourcify (default verifier) | Export `--show-standard-json-input` and submit via `https://explorer.ritualfoundation.org/api/verify` |
+| `404` on `/api/verify` | Pointed at `rpc.ritualfoundation.org` or used Etherscan `--verifier custom` | Use `https://explorer.ritualfoundation.org/api/verify` (`POST` JSON + `?jobId=` poll) |
+| `403 Forbidden` on verify POST / form | Site protection rejects certain Standard JSON payloads (e.g., `../` relative import paths or flagged library sources) | Flatten (`forge flatten`) or avoid `../` dependency paths before deploying; changing import paths or flattening after deployment alters the bytecode metadata hash unless compiled with `bytecode_hash = "none"` |
+| `Bytecode does not match` | Compiler/optimizer/EVM/via-IR mismatch or altered source metadata | Match `foundry.toml` settings (`solc`, `optimizer`, `optimizer_runs`, `evm_version`, `via_ir`) exactly |
+| `Pending in queue` for >2 min | Verifier service overloaded or stalled | Retry polling `GET /api/verify?jobId=...` or re-submit |
 
 ### Foundry Project Initialization
 
@@ -539,7 +517,7 @@ RITUAL_WS_URL=wss://rpc.ritualfoundation.org/ws
 PRIVATE_KEY=0x...your_deployer_private_key...
 
 # ===== Contract Verification =====
-RITUAL_VERIFIER_URL=https://rpc.ritualfoundation.org/api/verify
+RITUAL_VERIFIER_URL=https://explorer.ritualfoundation.org/api/verify
 
 # ===== Frontend (public) =====
 NEXT_PUBLIC_RITUAL_RPC_URL=https://rpc.ritualfoundation.org
@@ -707,15 +685,14 @@ forge script script/Deploy.s.sol:DeployScript \
 # 4. Note the deployed address from output
 # MyRitualConsumer deployed to: 0x1234...
 
-# 5. Verify on explorer
+# 5. Export Standard JSON Input and verify on explorer
 forge verify-contract \
-  --chain 784 \
-  --watch \
-  --verifier custom \
-  --verifier-url "$RITUAL_VERIFIER_URL" \
-  --verifier-api-key unused \
+  --show-standard-json-input \
   0x1234... \
-  src/MyRitualConsumer.sol:MyRitualConsumer
+  src/MyRitualConsumer.sol:MyRitualConsumer > standard-json.json
+
+# Open https://explorer.ritualfoundation.org/address/0x1234.../verify
+# or POST standardJsonInput to "$RITUAL_VERIFIER_URL" (https://explorer.ritualfoundation.org/api/verify)
 
 # 6. Update frontend .env
 echo 'NEXT_PUBLIC_CONSUMER_CONTRACT=0x1234...' >> ../frontend/.env.local
@@ -818,7 +795,7 @@ After deploying your dApp contracts, verify these items:
 
 ### Contract Source Verification
 
-- [ ] Run `forge verify-contract --chain 784 --watch --verifier custom --verifier-url "$RITUAL_VERIFIER_URL" --verifier-api-key unused <ADDRESS> <CONTRACT_ID>` and confirm `Pass - Verified`
+- [ ] Export Standard JSON Input (`forge verify-contract --show-standard-json-input <ADDRESS> <CONTRACT_ID> > standard-json.json`) and submit via `https://explorer.ritualfoundation.org/address/<ADDRESS>/verify` or `POST https://explorer.ritualfoundation.org/api/verify`, confirming `GET /api/verify/<ADDRESS>` returns `"verified": true`
 - [ ] Constructor arguments are correctly encoded (if any)
 - [ ] Source code matches the deployed bytecode (Foundry verifier compiles locally and compares)
 

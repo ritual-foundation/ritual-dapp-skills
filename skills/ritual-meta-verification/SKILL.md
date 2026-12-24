@@ -149,7 +149,7 @@ For checks with deterministic fixes, the protocol specifies the exact transforma
 
 | # | Check | Tier | Confidence | Command | Auto-Fix |
 |---|-------|------|-----------|---------|----------|
-| 5 | Contract source verified | T3 | HIGH | `forge verify-contract --chain "$RITUAL_CHAIN_ID" --watch --verifier custom --verifier-url "$RITUAL_VERIFIER_URL" --verifier-api-key unused "$ADDR" src/Contract.sol:Contract` — must end with `Pass - Verified` | Re-run with the selected deployment's chain ID and the compiler settings from foundry.toml |
+| 5 | Contract source verified | T3 | HIGH | `curl -fsS "${RITUAL_VERIFIER_URL:-https://explorer.ritualfoundation.org/api/verify}/$ADDR"` returns `"verified":true` (submit via `/address/$ADDR/verify` or `POST /api/verify` with Standard JSON Input) | Re-verify with matching compiler/optimizer settings from foundry.toml; if site protection returns `403`, avoid `../` import paths or flatten when bytecode metadata matches |
 
 **Pass condition:** Checks 1-4 must pass (at the appropriate tier). Check 5 should pass — if verification fails, the contract still works but source is not browsable on the explorer.
 

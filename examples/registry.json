@@ -3,7 +3,7 @@
   "rpc_endpoints": [
     "https://rpc.ritualfoundation.org"
   ],
-  "explorer_api": "https://explorer.ritualfoundation.org/api/v2/smart-contracts",
+  "explorer_api": "https://explorer.ritualfoundation.org/api/verify",
   "contracts": [
     {
       "name": "TweetRegistry",

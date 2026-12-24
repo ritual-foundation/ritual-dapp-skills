@@ -58,7 +58,7 @@ REGISTRY_PATH = REPO_ROOT / "examples" / "registry.json"
 DEFAULT_OUTPUT = REPO_ROOT / "examples" / "contracts"
 
 DEFAULT_RPC = "https://rpc.ritualfoundation.org"
-EXPLORER_API = "https://explorer.ritualfoundation.org/api/v2/smart-contracts"
+EXPLORER_API = "https://explorer.ritualfoundation.org/api/verify"
 
 
 # ---------------------------------------------------------------------------
@@ -154,20 +154,65 @@ def resolve_selectors(
 # ---------------------------------------------------------------------------
 
 
-def fetch_explorer_source(address: str) -> dict | None:
-    """Fetch verified source from the Ritual Chain explorer (Blockscout V2 API)."""
+def _safe_rel_source_path(raw_path: str) -> Path:
+    """Normalize a verified source key into a safe relative path."""
+    cleaned = raw_path.replace("\\", "/").lstrip("/")
+    parts = [part for part in cleaned.split("/") if part not in ("", ".", "..")]
+    return Path(*parts) if parts else Path("Contract.sol")
+
+
+def fetch_explorer_source(address: str, explorer_api: str = EXPLORER_API) -> dict | None:
+    """Fetch verified source/ABI from Ritual Explorer's /api/verify endpoints.
+
+    Supports both Ritual Explorer's REST schema:
+      - GET {explorer_api}/{address} -> {verified, contractName, compilerVersion, abi}
+      - GET {explorer_api}/{address}/source -> {sources: {path: content}, note?}
+    and legacy Blockscout-style payloads with ``source_code``.
+    """
+    base = explorer_api.rstrip("/")
     try:
-        resp = requests.get(f"{EXPLORER_API}/{address}", timeout=10)
-        if resp.ok:
-            data = resp.json()
-            if data.get("source_code"):
-                return {
-                    "source_code": data["source_code"],
-                    "compiler_version": data.get("compiler_version", "unknown"),
-                    "abi": data.get("abi", []),
-                    "name": data.get("name", "Unknown"),
-                    "origin": "explorer",
-                }
+        resp = requests.get(f"{base}/{address}", timeout=10)
+        if not resp.ok:
+            return None
+        data = resp.json()
+
+        # Legacy Blockscout-compatible response
+        if data.get("source_code"):
+            return {
+                "source_code": data["source_code"],
+                "sources": {},
+                "compiler_version": data.get("compiler_version") or "unknown",
+                "abi": data.get("abi") or [],
+                "name": data.get("name") or "Unknown",
+                "origin": "explorer",
+            }
+
+        if not data.get("verified"):
+            return None
+
+        sources: dict[str, str] = {}
+        try:
+            src_resp = requests.get(f"{base}/{address}/source", timeout=10)
+            if src_resp.ok:
+                src_data = src_resp.json()
+                raw_sources = src_data.get("sources")
+                if isinstance(raw_sources, dict):
+                    sources = {str(k): str(v) for k, v in raw_sources.items() if isinstance(v, str)}
+        except requests.RequestException:
+            pass
+
+        abi = data.get("abi") or []
+        if not sources and not abi:
+            return None
+
+        return {
+            "source_code": "\n\n".join(f"// File: {p}\n{c}" for p, c in sources.items()) if sources else "",
+            "sources": sources,
+            "compiler_version": data.get("compilerVersion") or data.get("compiler_version") or "unknown",
+            "abi": abi,
+            "name": data.get("contractName") or data.get("name") or "Unknown",
+            "origin": "explorer",
+        }
     except requests.RequestException:
         pass
     return None
@@ -247,6 +292,7 @@ def pull_one(
     name: str | None = None,
     github: dict | None = None,
     skip_4byte: bool = False,
+    explorer_api: str = EXPLORER_API,
 ) -> dict:
     """Pull all available data for a single contract address."""
     label = name or address[:10] + "..."
@@ -296,13 +342,20 @@ def pull_one(
 
     # 3. Verified source (explorer)
     print("\n[3/4] Fetching verified source from explorer...")
-    explorer = fetch_explorer_source(address)
+    explorer = fetch_explorer_source(address, explorer_api=explorer_api)
     if explorer:
         print(f"  Found: {explorer['name']} (compiler {explorer['compiler_version']})")
-        (contract_dir / "source.sol").write_text(explorer["source_code"])
+        if explorer["source_code"]:
+            (contract_dir / "source.sol").write_text(explorer["source_code"], encoding="utf-8")
+        if explorer.get("sources"):
+            sources_dir = contract_dir / "sources"
+            for rel_path, content in explorer["sources"].items():
+                dest = sources_dir / _safe_rel_source_path(rel_path)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(content, encoding="utf-8")
         if explorer["abi"]:
-            (contract_dir / "abi.json").write_text(json.dumps(explorer["abi"], indent=2) + "\n")
-        result["source"] = "explorer"
+            (contract_dir / "abi.json").write_text(json.dumps(explorer["abi"], indent=2) + "\n", encoding="utf-8")
+        result["source"] = "explorer" if explorer["source_code"] else "explorer-abi"
     else:
         print("  Not available")
         result["source"] = None
@@ -409,12 +462,14 @@ Examples:
     parser.add_argument("--features", nargs="*", help="Features list when registering (e.g., Scheduler HTTP)")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT, help="Output directory")
     parser.add_argument("--rpc", help="Override RPC endpoint")
+    parser.add_argument("--explorer-api", help="Override explorer verification API base URL")
     parser.add_argument("--skip-4byte", action="store_true", help="Skip 4byte.directory (faster)")
 
     args = parser.parse_args()
 
     # Build RPC client
     reg = load_registry()
+    explorer_api = args.explorer_api or reg.get("explorer_api") or EXPLORER_API
     endpoints = [args.rpc] if args.rpc else reg.get("rpc_endpoints", [DEFAULT_RPC])
     if DEFAULT_RPC not in endpoints:
         endpoints.append(DEFAULT_RPC)
@@ -433,15 +488,20 @@ Examples:
             sys.exit(0)
         print(f"Found {len(found)} contract(s)")
         for info in found:
-            r = pull_one(rpc, info["address"], args.output_dir, skip_4byte=args.skip_4byte)
+            r = pull_one(
+                rpc, info["address"], args.output_dir,
+                skip_4byte=args.skip_4byte, explorer_api=explorer_api,
+            )
             r["deploy_block"] = args.block
             r["tx_hash"] = info.get("tx_hash")
             results.append(r)
 
     elif args.address:
         # Ad-hoc mode
-        r = pull_one(rpc, args.address, args.output_dir,
-                      name=args.register, skip_4byte=args.skip_4byte)
+        r = pull_one(
+            rpc, args.address, args.output_dir,
+            name=args.register, skip_4byte=args.skip_4byte, explorer_api=explorer_api,
+        )
         results.append(r)
         if args.register:
             add_to_registry(reg, args.register, args.address, None, args.features)
@@ -457,9 +517,11 @@ Examples:
         if entry["address"] == "TBD":
             print(f"Error: '{args.name}' address is TBD — not yet deployed")
             sys.exit(1)
-        r = pull_one(rpc, entry["address"], args.output_dir,
-                      name=entry["name"], github=entry.get("github"),
-                      skip_4byte=args.skip_4byte)
+        r = pull_one(
+            rpc, entry["address"], args.output_dir,
+            name=entry["name"], github=entry.get("github"),
+            skip_4byte=args.skip_4byte, explorer_api=explorer_api,
+        )
         r["deploy_block"] = entry.get("deploy_block")
         r["features"] = entry.get("features", [])
         results.append(r)
@@ -470,9 +532,11 @@ Examples:
             if entry["address"] == "TBD":
                 print(f"\nSkipping {entry['name']} (address TBD)")
                 continue
-            r = pull_one(rpc, entry["address"], args.output_dir,
-                          name=entry["name"], github=entry.get("github"),
-                          skip_4byte=args.skip_4byte)
+            r = pull_one(
+                rpc, entry["address"], args.output_dir,
+                name=entry["name"], github=entry.get("github"),
+                skip_4byte=args.skip_4byte, explorer_api=explorer_api,
+            )
             r["deploy_block"] = entry.get("deploy_block")
             r["features"] = entry.get("features", [])
             results.append(r)
